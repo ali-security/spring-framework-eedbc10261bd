@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -264,6 +265,10 @@ public class ResourceWebHandler implements WebHandler, InitializingBean {
 	@Override
 	public void afterPropertiesSet() throws Exception {
 		resolveResourceLocations();
+
+		for (Resource location : this.locations) {
+			ResourceHandlerUtils.assertResourceLocation(location);
+		}
 
 		if (logger.isWarnEnabled() && CollectionUtils.isEmpty(this.locations)) {
 			logger.warn("Locations list is empty. No resources will be served unless a " +
@@ -522,7 +527,8 @@ public class ResourceWebHandler implements WebHandler, InitializingBean {
 	 * @return {@code true} if the path is invalid, {@code false} otherwise
 	 */
 	protected boolean isInvalidPath(String path) {
-		if (path.contains("WEB-INF") || path.contains("META-INF")) {
+		String pathLowerCase = path.toLowerCase(Locale.ROOT);
+		if (pathLowerCase.contains("web-inf") || pathLowerCase.contains("meta-inf")) {
 			if (logger.isWarnEnabled()) {
 				logger.warn("Path with \"WEB-INF\" or \"META-INF\": [" + path + "]");
 			}

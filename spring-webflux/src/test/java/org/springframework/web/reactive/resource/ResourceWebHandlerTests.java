@@ -17,6 +17,8 @@
 package org.springframework.web.reactive.resource;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,11 +29,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.core.io.buffer.DataBuffer;
@@ -43,6 +47,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.PathContainer;
+import org.springframework.util.DigestUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.reactive.HandlerMapping;
 import org.springframework.web.server.MethodNotAllowedException;
@@ -268,6 +273,37 @@ public class ResourceWebHandlerTests {
 		testInvalidPath("/%252E%252E/testsecret/secret.txt", handler);
 		testInvalidPath("%252E%252E%252Ftestsecret/secret.txt", handler);
 		testInvalidPath("%252F%252F%252E%252E%252F%252F%252E%252E" + secretPath, handler);
+
+		// CVE-2026-41843: case variants of WEB-INF and META-INF
+		testInvalidPath("/WEB-INF/web.xml", handler);
+		testInvalidPath("/web-inf/web.xml", handler);
+		testInvalidPath("/Web-Inf/web.xml", handler);
+		testInvalidPath("/META-INF/MANIFEST.MF", handler);
+		testInvalidPath("/meta-inf/manifest.mf", handler);
+		testInvalidPath("/Meta-Inf/MANIFEST.MF", handler);
+		testInvalidPath("/%77eb-inf/web.xml", handler);
+	}
+
+	@Test  // CVE-2026-41843
+	public void versionedResourceDoesNotExposeProtectedDirectory(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		Path webInfDir = Files.createDirectory(locationDir.resolve("WEB-INF"));
+		byte[] content = "<web-app/>".getBytes(UTF_8);
+		Files.write(webInfDir.resolve("web.xml"), content);
+		String hash = DigestUtils.md5DigestAsHex(content);
+
+		VersionResourceResolver versionResolver = new VersionResourceResolver();
+		versionResolver.addContentVersionStrategy("/**");
+
+		ResourceWebHandler handler = new ResourceWebHandler();
+		handler.setLocations(Collections.singletonList(
+				new FileSystemResource(locationDir.toFile().getAbsolutePath() + "/")));
+		handler.setResourceResolvers(Arrays.asList(versionResolver, new PathResourceResolver()));
+		handler.afterPropertiesSet();
+
+		// Removing every occurrence of "-{hash}" would turn this into "WEB-INF/web.xml"
+		testInvalidPath("WEB-" + hash + "-INF/web-" + hash + ".xml", handler);
+		testInvalidPath("/WEB-" + hash + "-INF/web-" + hash + ".xml", handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceWebHandler handler) {
