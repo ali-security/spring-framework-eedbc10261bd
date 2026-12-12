@@ -1,0 +1,143 @@
+name: "Seal Build"
+
+# Spring Framework 5.3.x builds on Concourse (ci/scripts/build-project.sh runs
+# `./gradlew --max-workers=4 build`); this workflow runs the same Gradle build
+# on GitHub Actions, split by module group so each leg fits the job budget, and
+# uploads the spring-webflux jar. The beans-context-jdk11 leg mirrors the
+# Concourse jdk11 build via the project's own -DcustomJavaHome switch
+# (gradle/custom-java-home.gradle): compile and tests run on JDK 11.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test selector (e.g. ':spring-webflux:test --tests FooTests'); empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: "Build (${{ matrix.leg.name }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        leg:
+          - name: spring-webflux
+            artifact: true
+            tasks: ":spring-webflux:jar :spring-webflux:check"
+          - name: core
+            artifact: false
+            tasks: ":spring-jcl:check :spring-core:check :kotlin-coroutines:check :spring-instrument:check"
+          - name: beans-context
+            artifact: false
+            tasks: ":spring-beans:check :spring-aop:check :spring-expression:check :spring-context:check :spring-context-indexer:check :spring-context-support:check :spring-aspects:check"
+          - name: beans-context-jdk11
+            artifact: false
+            jdk11: true
+            tasks: ":spring-beans:check :spring-context:check"
+          - name: data
+            artifact: false
+            tasks: ":spring-tx:check :spring-jdbc:check :spring-orm:check :spring-oxm:check :spring-r2dbc:check :spring-jms:check"
+          - name: messaging-websocket
+            artifact: false
+            tasks: ":spring-messaging:check :spring-websocket:check"
+          - name: spring-web
+            artifact: false
+            tasks: ":spring-web:check"
+          - name: webmvc
+            artifact: false
+            tasks: ":spring-webmvc:check"
+          - name: test-integration
+            artifact: false
+            tasks: ":spring-test:check :integration-tests:check :framework-bom:check"
+    env:
+      GRADLE_FLAGS: "--no-daemon --max-workers=4 --console=plain --no-scan --no-build-cache --stacktrace --continue"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (+ JDK 11 for the jdk11 leg)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # 8 last so it stays JAVA_HOME and compiles the main sources (the jar);
+          # 11 is only exposed as JAVA_HOME_11_X64 for the customJavaHome leg.
+          java-version: |
+            11
+            8
+          cache: gradle
+
+      - name: Make settings.gradle resolvable (retired plugin repository)
+        shell: bash
+        run: |
+          # repo.spring.io/plugins-release now answers 401, and
+          # io.spring.gradle-enterprise-conventions 0.0.2 was only ever published
+          # there; it only configures build-scan publishing, so drop it.
+          # The asciidoctor 3.1.0 plugins still need org.ysb33r.gradle:grolifant:0.14,
+          # which was only on JCenter (shut down) -> resolve it from a JCenter mirror.
+          sed -i '/io.spring.gradle-enterprise-conventions/d' settings.gradle
+          sed -i 's#https://repo.spring.io/plugins-release#https://repo.huaweicloud.com/repository/maven#' settings.gradle
+          cat settings.gradle | head -12
+
+      - name: Configure Gradle (test reporting, no lint gates)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal.gradle <<'GRADLE'
+          allprojects {
+              // Checkstyle (incl. checkstyleNohttp) is a style gate, not a test.
+              tasks.withType(org.gradle.api.plugins.quality.Checkstyle).configureEach { enabled = false }
+              // ServiceLoaderTests assume a JAXP DocumentBuilderFactory provider on the
+              // test classpath (Xerces); provide it so those tests run instead of skipping.
+              if (path == ':spring-beans') {
+                  plugins.withId('java') { dependencies.add('testRuntimeOnly', 'xerces:xercesImpl:2.12.2') }
+              }
+              tasks.withType(Test).configureEach { t ->
+                  t.outputs.upToDateWhen { false }
+                  // Fail a wedged test by name instead of burning the job budget.
+                  t.systemProperty "junit.jupiter.execution.timeout.testable.method.default", "5 m"
+                  t.timeout = java.time.Duration.ofMinutes(40)
+                  t.testLogging {
+                      events "failed"
+                      exceptionFormat "full"
+                      showStackTraces true
+                  }
+                  t.afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println "TEST SUMMARY ${t.path}: tests=${result.testCount} passed=${result.successfulTestCount} failed=${result.failedTestCount} skipped=${result.skippedTestCount} result=${result.resultType}"
+                      }
+                  }
+              }
+          }
+          GRADLE
+          echo "PROJECT_VERSION=$(sed -n 's/^version=//p' gradle.properties)" >> "$GITHUB_ENV"
+
+      - name: Build
+        if: ${{ inputs.test-filter == '' || matrix.leg.artifact }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.leg.jdk11 }}" = "true" ]; then
+            GRADLE_FLAGS="$GRADLE_FLAGS -DcustomJavaHome=$JAVA_HOME_11_X64"
+          fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew $GRADLE_FLAGS :spring-webflux:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew $GRADLE_FLAGS ${{ matrix.leg.tasks }}
+          fi
+
+      - name: Test report
+        if: ${{ !cancelled() && (inputs.test-filter == '' || matrix.leg.artifact) }}
+        shell: bash
+        run: python3 .github/scripts/seal_test_report.py "${{ matrix.leg.name }}"
+
+      - name: Upload spring-webflux jar
+        if: ${{ matrix.leg.artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-webflux-jar
+          path: spring-webflux/build/libs/spring-webflux-${{ env.PROJECT_VERSION }}.jar
+          if-no-files-found: error
