@@ -18,17 +18,26 @@ package org.springframework.web.reactive.function.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpMethod;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * @author Arjen Poutsma
@@ -122,6 +131,61 @@ public class PathResourceLookupFunctionTests {
 				})
 				.expectComplete()
 				.verify();
+	}
+
+	@Test
+	public void fileSystemResourceServesFileUnderLocation(@TempDir Path tempDir) throws Exception {
+		FileSystemResource location = initFileSystemLocation(tempDir);
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		File expected = tempDir.resolve("static").resolve("allowed.txt").toFile();
+		StepVerifier.create(function.apply(initRequest("/resources/allowed.txt")))
+				.expectNextMatches(resource -> {
+					try {
+						return expected.getCanonicalFile().equals(resource.getFile().getCanonicalFile());
+					}
+					catch (IOException ex) {
+						return false;
+					}
+				})
+				.expectComplete()
+				.verify();
+	}
+
+	@Test
+	public void fileSystemResourceRejectsEncodedPathTraversal(@TempDir Path tempDir) throws Exception {
+		FileSystemResource location = initFileSystemLocation(tempDir);
+		assertThat(tempDir.resolve("secret.txt")).exists();
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		testEncodedPathTraversal(function, "%2F%2F..%2Fsecret.txt");
+		testEncodedPathTraversal(function, "%2F%2F%2E%2E%2Fsecret.txt");
+		testEncodedPathTraversal(function, "child%2F%2F..%2F..%2Fsecret.txt");
+		testEncodedPathTraversal(function, "child/%2F..%2F..%2Fsecret.txt");
+		testEncodedPathTraversal(function, "%5C%5C..%5Csecret.txt");
+		testEncodedPathTraversal(function, "child%5C%5C..%5C..%5Csecret.txt");
+	}
+
+	private void testEncodedPathTraversal(PathResourceLookupFunction function, String path) {
+		Mono<Resource> result = function.apply(initRequest("/resources/" + path));
+		assertThat(result.blockOptional())
+				.as("Path traversal via \"" + path + "\" must not resolve a resource")
+				.isEmpty();
+	}
+
+	private static FileSystemResource initFileSystemLocation(Path tempDir) throws IOException {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		Files.createDirectory(locationDir.resolve("child"));
+		Files.write(locationDir.resolve("allowed.txt"), "allowed".getBytes(StandardCharsets.UTF_8));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		return new FileSystemResource(locationDir.toFile().getAbsolutePath() + "/");
+	}
+
+	private static ServerRequest initRequest(String path) {
+		// Use a pre-built URI so that encoded characters in the path are kept as-is
+		MockServerHttpRequest mockRequest = MockServerHttpRequest.method(HttpMethod.GET,
+				URI.create("https://localhost" + path)).build();
+		return new DefaultServerRequest(MockServerWebExchange.from(mockRequest), Collections.emptyList());
 	}
 
 }

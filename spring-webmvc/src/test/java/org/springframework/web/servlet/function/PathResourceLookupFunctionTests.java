@@ -17,13 +17,19 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.web.servlet.handler.PathPatternsTestUtils;
 
@@ -94,6 +100,49 @@ class PathResourceLookupFunctionTests {
 		assertThat(result.isPresent()).isTrue();
 
 		assertThat(result.get().getFile()).isEqualTo(defaultResource.getFile());
+	}
+
+	@Test
+	void fileSystemResourceServesFileUnderLocation(@TempDir Path tempDir) throws Exception {
+		FileSystemResource location = initFileSystemLocation(tempDir);
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+		ServerRequest request = initRequest("GET", "/resources/allowed.txt");
+
+		Optional<Resource> result = function.apply(request);
+		assertThat(result.isPresent()).isTrue();
+
+		File expected = tempDir.resolve("static").resolve("allowed.txt").toFile();
+		assertThat(result.get().getFile().getCanonicalFile()).isEqualTo(expected.getCanonicalFile());
+	}
+
+	@Test
+	void fileSystemResourceRejectsEncodedPathTraversal(@TempDir Path tempDir) throws Exception {
+		FileSystemResource location = initFileSystemLocation(tempDir);
+		assertThat(tempDir.resolve("secret.txt")).exists();
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		testEncodedPathTraversal(function, "%2F%2F..%2Fsecret.txt");
+		testEncodedPathTraversal(function, "%2F%2F%2E%2E%2Fsecret.txt");
+		testEncodedPathTraversal(function, "child%2F%2F..%2F..%2Fsecret.txt");
+		testEncodedPathTraversal(function, "child/%2F..%2F..%2Fsecret.txt");
+		testEncodedPathTraversal(function, "%5C%5C..%5Csecret.txt");
+		testEncodedPathTraversal(function, "child%5C%5C..%5C..%5Csecret.txt");
+	}
+
+	private void testEncodedPathTraversal(PathResourceLookupFunction function, String path) {
+		ServerRequest request = initRequest("GET", "/resources/" + path);
+		Optional<Resource> result = function.apply(request);
+		assertThat(result)
+				.as("Path traversal via \"" + path + "\" must not resolve a resource")
+				.isEmpty();
+	}
+
+	private static FileSystemResource initFileSystemLocation(Path tempDir) throws IOException {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		Files.createDirectory(locationDir.resolve("child"));
+		Files.write(locationDir.resolve("allowed.txt"), "allowed".getBytes(StandardCharsets.UTF_8));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		return new FileSystemResource(locationDir.toFile().getAbsolutePath() + "/");
 	}
 
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
