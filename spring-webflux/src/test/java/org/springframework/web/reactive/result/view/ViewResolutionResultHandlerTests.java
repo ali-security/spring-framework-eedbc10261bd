@@ -50,6 +50,7 @@ import org.springframework.web.reactive.HandlerResult;
 import org.springframework.web.reactive.accept.HeaderContentTypeResolver;
 import org.springframework.web.reactive.accept.RequestedContentTypeResolver;
 import org.springframework.web.server.NotAcceptableStatusException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpResponse;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
@@ -228,6 +229,41 @@ public class ViewResolutionResultHandlerTests {
 		exchange = MockServerWebExchange.from(get("/account.123"));
 		handler.handleResult(exchange, result).block(Duration.ofMillis(5000));
 		assertResponseBody(exchange, "account: {id=123}");
+	}
+
+	@Test
+	public void defaultViewNameWithRedirectPrefixFails() {
+		MethodParameter returnType = on(Handler.class).resolveReturnType(Mono.class, String.class);
+		HandlerResult result = new HandlerResult(new Object(), Mono.empty(), returnType, this.bindingContext);
+		ViewResolutionResultHandler handler = resultHandler(new TestViewResolver("account"));
+
+		MockServerWebExchange exchange = MockServerWebExchange.from(get("/redirect:account"));
+		Mono<Void> mono = handler.handleResult(exchange, result);
+		StepVerifier.create(mono)
+				.expectNextCount(0)
+				.expectError(ResponseStatusException.class)
+				.verify();
+	}
+
+	@Test
+	public void defaultViewNameWithRedirectPrefixDoesNotRedirectToExternalHost() {
+		StaticApplicationContext context = new StaticApplicationContext();
+		context.refresh();
+		UrlBasedViewResolver resolver = new UrlBasedViewResolver();
+		resolver.setApplicationContext(context);
+
+		MethodParameter returnType = on(Handler.class).resolveReturnType(Mono.class, Void.class);
+		HandlerResult result = new HandlerResult(new Object(), Mono.empty(), returnType, this.bindingContext);
+		ViewResolutionResultHandler handler = resultHandler(resolver);
+
+		MockServerWebExchange exchange = MockServerWebExchange.from(get("/redirect:https://evil.example/landing"));
+		StepVerifier.create(handler.handleResult(exchange, result))
+				.expectErrorSatisfies(ex -> {
+					assertThat(ex).isInstanceOf(ResponseStatusException.class);
+					assertThat(((ResponseStatusException) ex).getStatus()).isEqualTo(HttpStatus.BAD_REQUEST);
+				})
+				.verify();
+		assertThat(exchange.getResponse().getHeaders().getLocation()).isNull();
 	}
 
 	@Test
